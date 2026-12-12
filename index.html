@@ -709,6 +709,19 @@ const icon = {
 /* =========================================================
    BACKEND (Firebase — security enforced by firestore.rules)
    ========================================================= */
+// Small on-device store (IndexedDB) for the admin's copy of the data.
+const LOCAL = (() => {
+  let dbp = null;
+  const open = () => dbp || (dbp = new Promise((res, rej) => { try{ const r = indexedDB.open('twinsure-cache', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('kv'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); } catch(e){ rej(e); } }));
+  const tx = (mode, fn) => open().then(d => new Promise((res, rej) => { const t = d.transaction('kv', mode), st = t.objectStore('kv'), q = fn(st);
+    t.oncomplete = () => res(q && q.result); t.onerror = () => rej(t.error); }));
+  return { get: k => tx('readonly', st => st.get(k)).catch(() => null), set: (k, v) => tx('readwrite', st => st.put(v, k)).catch(() => null),
+    del: k => tx('readwrite', st => st.delete(k)).catch(() => null), clear: () => tx('readwrite', st => st.clear()).catch(() => null) };
+})();
+const RECENT = { key:'', rec:null };
+// Keep the on-device copy in step with changes made on this phone.
+function saveLocalCopy(){ if(!RECENT.key || !S.me || S.me.role !== 'admin') return; RECENT.rec.policies = S.policies; RECENT.rec.people = S.people; LOCAL.set(RECENT.key, RECENT.rec); }
 async function makeFirebase(cfg){
   const B = 'https://www.gstatic.com/firebasejs/10.12.2/';
   const [AppM, A, F] = await Promise.all([import(B+'firebase-app.js'), import(B+'firebase-auth.js'), import(B+'firebase-firestore.js')]);
@@ -840,17 +853,33 @@ async function makeFirebase(cfg){
         throw new Error('Setup is already done. Please log in on the Admin tab.');
       }
     },
-    async loadAll(me){
+    async loadAll(me, opts){
       const by = (name, field) => me.role === 'admin' ? col(name) : F.query(col(name), F.where(field, '==', me.loginId));
       const f = me.role === 'customer' ? 'customerLoginId' : 'employeeLoginId';
       const isC = me.role === 'customer';
+      const list = s => s.docs.map(d => ({ id:d.id, ...d.data() }));
+      // Admin: keep a copy on this device and fetch only what changed, to stay inside the database's free daily reads.
+      if(me.role === 'admin'){
+        const key = 'tw-admin-' + cfg.projectId + '-' + me.loginId, c = await LOCAL.get(key);
+        const now = new Date(), today = now.toISOString().slice(0, 10), full = !(c && c.day === today && !(opts && opts.full));
+        const since = c ? new Date(new Date(c.syncAt).getTime() - 10 * 60000).toISOString() : '';
+        const peopleOld = !c || full || (now - new Date(c.peopleAt)) > 3 * 3600000;
+        const [pol, ppl, cb, cl] = await Promise.all([
+          full ? F.getDocs(col('policies')) : F.getDocs(F.query(col('policies'), F.where('updatedAt', '>', since))),
+          peopleOld ? F.getDocs(col('people')) : null, F.getDocs(col('callbacks')), F.getDocs(col('claims'))]);
+        let policies = list(pol), people = ppl ? ppl.docs.map(d => d.data()) : c.people;
+        if(!full){ const m = new Map(c.policies.map(x => [x.id, x])); policies.forEach(x => m.set(x.id, x)); policies = [...m.values()]; }
+        const rec = { day:today, syncAt:now.toISOString(), peopleAt: ppl ? now.toISOString() : c.peopleAt, policies, people };
+        LOCAL.set(key, rec);
+        RECENT.key = key; RECENT.rec = rec;
+        return { policies, callbacks:list(cb), claims:list(cl), people, kyc:null, files:[] };
+      }
       const [pol, cb, cl, ppl, kyc, files] = await Promise.all([
         F.getDocs(by('policies', f)), F.getDocs(by('callbacks', f)),
         me.role === 'employee' ? (me.claimTeam === true ? F.getDocs(col('claims')) : null) : F.getDocs(by('claims', f)),
-        me.role === 'admin' ? F.getDocs(col('people')) : null,
+        null,
         isC ? F.getDoc(F.doc(db, 'kyc', me.loginId)) : null,
         isC ? F.getDocs(F.query(col('files'), F.where('customerLoginId', '==', me.loginId))) : null]);
-      const list = s => s.docs.map(d => ({ id:d.id, ...d.data() }));
       return { policies:list(pol), callbacks:list(cb), claims: cl ? list(cl) : [], people: ppl ? ppl.docs.map(d => d.data()) : [],
         kyc: kyc && kyc.exists() ? kyc.data() : null, files: files ? list(files) : [] };
     },
@@ -955,8 +984,8 @@ function makePerson({ role, name, phone, mail, pin, loginId, active, claimTeam, 
   if(emailTaken(rec.authEmail, self)) throw new Error(`Another ${ROLE_LABEL[role].toLowerCase()} named "${name}" already has this password. Choose a different password.`);
   return rec;
 }
-async function loadData(){
-  const r = await S.be.loadAll(S.me);
+async function loadData(opts){
+  const r = await S.be.loadAll(S.me, opts);
   S.policies = r.policies; S.callbacks = r.callbacks; S.people = r.people; S.claims = r.claims || []; S.kyc = r.kyc || null; S.files = r.files || []; S.kycList = null; S.dlLog = undefined;
   if(S.me.role === 'admin' && S.be.setPhoneEmails) syncMobileLogins();
 }
@@ -1190,14 +1219,16 @@ function shell(inner, nav=''){
   <div class="topbar">
     <h1 class="tb-brand"><img src="icon-192.png" alt="" width="34" height="34">${esc(APP_NAME)}</h1>
     <div class="who"><b>${esc(me.name)}</b>${esc(roleName(me))} · ${esc(me.loginId)}</div>
-    ${me.role !== 'customer' ? `<button data-act="refresh">Refresh</button>` : ''}
+    ${me.role !== 'customer' ? `<button data-act="refresh">Refresh</button>` : ''}${me.role === 'admin' ? `<button data-act="fullrefresh" title="Reload every policy and customer from the database (uses more of the daily free limit)">Full reload</button>` : ''}
     ${householdList().length > 1 ? `<button data-act="members">Switch member</button>` : ''}
     <button data-act="mypw" title="Change password">Password</button>
     <button data-act="logout">Log out</button>
   </div>
   <div class="wrap">${inner}</div>${nav}`;
 }
+let __saveT = 0;
 function render(){
+  if(S.me && S.me.role === 'admin' && RECENT.key){ clearTimeout(__saveT); __saveT = setTimeout(saveLocalCopy, 1500); }
   if(!S.me) return renderLogin();
   if(S.me.role === 'customer') return shell(customerView(), customerNav());
   if(S.me.role === 'employee') return shell(employeeView());
@@ -2699,6 +2730,7 @@ document.addEventListener('click', async e => {
   }
   if(act === 'loginrole'){ S.loginRole = el.dataset.r; return renderLogin(); }
   if(act === 'logout') return doLogout();
+  if(act === 'fullrefresh'){ el.disabled = true; try{ await loadData({ full:true }); Object.keys(FILECACHE).forEach(k => delete FILECACHE[k]); render(); toast('All data reloaded'); } catch(err){ toast(friendly(err)); el.disabled = false; } return; }
   if(act === 'refresh'){ el.disabled = true; try{ await loadData(); Object.keys(FILECACHE).forEach(k => delete FILECACHE[k]); if(S.tab === 'kyc') S.kycList = await S.be.loadKyc(); render(); toast('Updated'); } catch(err){ toast(friendly(err)); el.disabled = false; } return; }
   if(act === 'setup'){
     return openModal(`<h2>First-time admin setup</h2><p class="muted small">Only works once, on a new installation.</p>
